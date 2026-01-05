@@ -12,4 +12,5 @@ cryptography
 schedule
 pyjwt
 passlib[bcrypt]
+bcrypt<5.0.0
 

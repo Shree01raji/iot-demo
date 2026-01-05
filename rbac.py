@@ -14,6 +14,8 @@ from fastapi import HTTPException, Depends, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from passlib.context import CryptContext
 from dotenv import load_dotenv
+import psycopg2
+from psycopg2 import pool
 
 load_dotenv()
 
@@ -141,13 +143,64 @@ class User:
 class RBACManager:
     """Manages RBAC operations including authentication and authorization"""
     
-    def __init__(self):
-        self.users: Dict[str, User] = {}
-        self.user_passwords: Dict[str, str] = {}  # In production, use database
-        self._initialize_default_users()
+    def __init__(self, database_url: Optional[str] = None):
+        self.users: Dict[str, User] = {}  # Cache for loaded users
+        self.database_url = database_url or os.getenv("DATABASE_URL", "").replace("postgresql+asyncpg://", "postgresql://")
+        self.pg_pool = None
+        if self.database_url:
+            try:
+                self.pg_pool = pool.SimpleConnectionPool(1, 10, self.database_url)
+                logger.info("✅ RBAC database connection pool initialized")
+            except Exception as e:
+                logger.warning(f"Failed to initialize RBAC database pool: {e}")
+        self._load_users_from_db()
+    
+    def _get_db_conn(self):
+        """Get database connection"""
+        if not self.pg_pool:
+            return None
+        try:
+            return self.pg_pool.getconn()
+        except:
+            return None
+    
+    def _release_db_conn(self, conn):
+        """Release database connection"""
+        if self.pg_pool and conn:
+            self.pg_pool.putconn(conn)
+    
+    def _load_users_from_db(self):
+        """Load users from database into memory cache"""
+        conn = self._get_db_conn()
+        if not conn:
+            logger.warning("No database connection, using in-memory users only")
+            self._initialize_default_users()
+            return
+        
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT username, password_hash, role, user_id FROM users")
+            rows = cur.fetchall()
+            
+            for username, password_hash, role_str, user_id in rows:
+                try:
+                    role = Role(role_str)
+                    user = User(username, role, user_id=user_id or f"user_{username}")
+                    self.users[username] = user
+                    # Note: We don't store password hashes in memory for security
+                except ValueError:
+                    logger.warning(f"Invalid role '{role_str}' for user '{username}', skipping")
+            
+            cur.close()
+            logger.info(f"✅ Loaded {len(self.users)} users from database")
+        except Exception as e:
+            logger.error(f"Error loading users from database: {e}")
+            self._initialize_default_users()
+        finally:
+            self._release_db_conn(conn)
     
     def _initialize_default_users(self):
-        """Initialize default users for testing"""
+        """Initialize default users for testing (fallback if no database)"""
         default_users = [
             ("admin", "admin123", Role.ADMIN),
             ("operator", "operator123", Role.OPERATOR),
@@ -157,8 +210,12 @@ class RBACManager:
         ]
         
         for username, password, role in default_users:
-            self.create_user(username, password, role)
-            logger.info(f"Created default user: {username} with role: {role.value}")
+            if username not in self.users:
+                try:
+                    self.create_user(username, password, role)
+                    logger.info(f"Created default user: {username} with role: {role.value}")
+                except ValueError:
+                    pass  # User already exists
     
     def hash_password(self, password: str) -> str:
         """Hash a password"""
@@ -168,33 +225,109 @@ class RBACManager:
         """Verify a password against its hash"""
         return pwd_context.verify(plain_password, hashed_password)
     
-    def create_user(self, username: str, password: str, role: Role) -> User:
-        """Create a new user"""
+    def create_user(self, username: str, password: str, role: Role, room_id: Optional[int] = None) -> User:
+        """Create a new user in database and memory cache"""
+        # Check if user exists in cache
         if username in self.users:
             raise ValueError(f"User {username} already exists")
         
         hashed_password = self.hash_password(password)
-        user = User(username, role, user_id=f"user_{len(self.users) + 1}")
+        user_id = f"user_{len(self.users) + 1}"
+        user = User(username, role, user_id=user_id)
         
+        # Save to database if available
+        conn = self._get_db_conn()
+        if conn:
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, role, user_id, room_id) VALUES (%s, %s, %s, %s, %s)",
+                    (username, hashed_password, role.value, user_id, room_id)
+                )
+                conn.commit()
+                cur.close()
+                logger.info(f"Created user in database: {username} with role: {role.value}, room_id: {room_id}")
+            except psycopg2.IntegrityError:
+                conn.rollback()
+                raise ValueError(f"User {username} already exists in database")
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"Error creating user in database: {e}")
+                raise
+            finally:
+                self._release_db_conn(conn)
+        
+        # Add to memory cache
         self.users[username] = user
-        self.user_passwords[username] = hashed_password
         
-        logger.info(f"Created user: {username} with role: {role.value}")
         return user
     
     def authenticate_user(self, username: str, password: str) -> Optional[User]:
         """Authenticate a user and return User object if valid"""
+        # First check cache
         if username not in self.users:
-            logger.warning(f"Authentication failed: User {username} not found")
-            return None
+            # Try to load from database
+            conn = self._get_db_conn()
+            if conn:
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT username, password_hash, role, user_id FROM users WHERE username = %s", (username,))
+                    row = cur.fetchone()
+                    cur.close()
+                    
+                    if row:
+                        username_db, password_hash, role_str, user_id = row
+                        try:
+                            role = Role(role_str)
+                            user = User(username, role, user_id=user_id or f"user_{username}")
+                            self.users[username] = user  # Cache it
+                        except ValueError:
+                            logger.warning(f"Invalid role for user {username}")
+                            self._release_db_conn(conn)
+                            return None
+                    else:
+                        logger.warning(f"Authentication failed: User {username} not found")
+                        self._release_db_conn(conn)
+                        return None
+                except Exception as e:
+                    logger.error(f"Error loading user from database: {e}")
+                    self._release_db_conn(conn)
+                    return None
+                finally:
+                    self._release_db_conn(conn)
+            else:
+                logger.warning(f"Authentication failed: User {username} not found")
+                return None
         
-        hashed_password = self.user_passwords.get(username)
-        if not hashed_password or not self.verify_password(password, hashed_password):
-            logger.warning(f"Authentication failed: Invalid password for {username}")
-            return None
+        # Get password hash from database
+        conn = self._get_db_conn()
+        if conn:
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT password_hash FROM users WHERE username = %s", (username,))
+                row = cur.fetchone()
+                cur.close()
+                
+                if row:
+                    hashed_password = row[0]
+                    if not self.verify_password(password, hashed_password):
+                        logger.warning(f"Authentication failed: Invalid password for {username}")
+                        self._release_db_conn(conn)
+                        return None
+                    
+                    logger.info(f"User {username} authenticated successfully")
+                    self._release_db_conn(conn)
+                    return self.users[username]
+                else:
+                    self._release_db_conn(conn)
+                    return None
+            except Exception as e:
+                logger.error(f"Error authenticating user: {e}")
+                self._release_db_conn(conn)
+                return None
         
-        logger.info(f"User {username} authenticated successfully")
-        return self.users[username]
+        logger.warning(f"Authentication failed: No database connection")
+        return None
     
     def generate_token(self, user: User) -> str:
         """Generate JWT token for user"""
@@ -228,30 +361,137 @@ class RBACManager:
             return None
         
         username = payload.get("sub")
-        if username and username in self.users:
+        if not username:
+            return None
+        
+        # Check cache first
+        if username in self.users:
             return self.users[username]
+        
+        # Load from database if not in cache
+        conn = self._get_db_conn()
+        if conn:
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT username, role, user_id FROM users WHERE username = %s", (username,))
+                row = cur.fetchone()
+                cur.close()
+                
+                if row:
+                    username_db, role_str, user_id = row
+                    try:
+                        role = Role(role_str)
+                        user = User(username, role, user_id=user_id or f"user_{username}")
+                        self.users[username] = user  # Cache it
+                        return user
+                    except ValueError:
+                        return None
+            except Exception as e:
+                logger.error(f"Error loading user from database: {e}")
+            finally:
+                self._release_db_conn(conn)
+        
         return None
     
     def get_user(self, username: str) -> Optional[User]:
         """Get user by username"""
-        return self.users.get(username)
+        # Check cache first
+        if username in self.users:
+            return self.users[username]
+        
+        # Load from database
+        conn = self._get_db_conn()
+        if conn:
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT username, role, user_id FROM users WHERE username = %s", (username,))
+                row = cur.fetchone()
+                cur.close()
+                
+                if row:
+                    username_db, role_str, user_id = row
+                    try:
+                        role = Role(role_str)
+                        user = User(username, role, user_id=user_id or f"user_{username}")
+                        self.users[username] = user  # Cache it
+                        return user
+                    except ValueError:
+                        return None
+            except Exception as e:
+                logger.error(f"Error loading user from database: {e}")
+            finally:
+                self._release_db_conn(conn)
+        
+        return None
     
     def update_user_role(self, username: str, new_role: Role) -> bool:
-        """Update user's role"""
-        if username not in self.users:
-            return False
+        """Update user's role in database and cache"""
+        # Update in database
+        conn = self._get_db_conn()
+        if conn:
+            try:
+                cur = conn.cursor()
+                cur.execute("UPDATE users SET role = %s, updated_at = CURRENT_TIMESTAMP WHERE username = %s", 
+                           (new_role.value, username))
+                if cur.rowcount == 0:
+                    cur.close()
+                    self._release_db_conn(conn)
+                    return False
+                conn.commit()
+                cur.close()
+                logger.info(f"Updated user {username} role to {new_role.value} in database")
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"Error updating user role in database: {e}")
+                self._release_db_conn(conn)
+                return False
+            finally:
+                self._release_db_conn(conn)
         
-        self.users[username].role = new_role
-        self.users[username].permissions = ROLE_PERMISSIONS.get(new_role, set())
-        logger.info(f"Updated user {username} role to {new_role.value}")
+        # Update in cache
+        if username in self.users:
+            self.users[username].role = new_role
+            self.users[username].permissions = ROLE_PERMISSIONS.get(new_role, set())
+        else:
+            # Reload from database
+            self._load_users_from_db()
+        
         return True
     
     def list_users(self) -> List[Dict]:
-        """List all users"""
-        return [user.to_dict() for user in self.users.values()]
+        """List all users from database"""
+        users_list = []
+        conn = self._get_db_conn()
+        if conn:
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT username, role, user_id, created_at FROM users ORDER BY username")
+                rows = cur.fetchall()
+                cur.close()
+                
+                for username, role_str, user_id, created_at in rows:
+                    try:
+                        role = Role(role_str)
+                        user = User(username, role, user_id=user_id or f"user_{username}")
+                        user_dict = user.to_dict()
+                        user_dict["created_at"] = created_at.isoformat() if created_at else None
+                        users_list.append(user_dict)
+                    except ValueError:
+                        continue
+            except Exception as e:
+                logger.error(f"Error listing users from database: {e}")
+            finally:
+                self._release_db_conn(conn)
+        else:
+            # Fallback to cache
+            users_list = [user.to_dict() for user in self.users.values()]
+        
+        return users_list
 
 # Global RBAC manager instance
-rbac_manager = RBACManager()
+# Initialize with database URL from environment
+database_url = os.getenv("DATABASE_URL", "").replace("postgresql+asyncpg://", "postgresql://")
+rbac_manager = RBACManager(database_url=database_url if database_url else None)
 
 # FastAPI Dependencies
 async def get_current_user(
@@ -406,4 +646,6 @@ if __name__ == "__main__":
         print(f"\n✅ Viewer authenticated: {viewer.username}")
         print(f"✅ Has VIEW_DATA: {viewer.has_permission(Permission.VIEW_DATA)}")
         print(f"❌ Has MANAGE_USERS: {viewer.has_permission(Permission.MANAGE_USERS)}")
+
+
 
